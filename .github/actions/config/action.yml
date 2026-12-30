@@ -1,0 +1,165 @@
+name: Config
+description: >-
+  What cmake.yml of openDAQ-CI builds the stagings of ASAM-CMP-Modules by: the commits, the matrix, the presets, and
+  the core stagings each job is built against. A step of stage.yml here, and of the config job of whoever
+  builds this layer in a run of its own (the bundle).
+
+inputs:
+  ref:
+    description: >-
+      The commit to stage: a sha, branch or tag, e.g.
+      "main"    // empty: the run's commit in this repository's own run, the head of the default branch elsewhere
+    default: ''
+  opendaq-ref:
+    description: >-
+      The core to build against: a commit, branch or tag of openDAQ, e.g.
+      "main"    // empty: opendaq_ref of the commit staged
+    default: ''
+  exclude-jobs:
+    description: >-
+      Wildcard patterns of the jobs not built, e.g.
+      ["manylinux*", "windows-*-x86-*"]
+    default: '[]'
+
+outputs:
+  config:
+    description: >-
+      {
+        "repository": "openDAQ/ASAM-CMP-Modules",               // the inputs of cmake.yml: what to build
+        "ref": "8cb3f03a1c2e4b5d6f708192a3b4c5d6e7f80912",
+        "opendaq-ref": "af739304ec76bd08362678856e02eb7a5ca50d5f",
+        "matrix": {"include": [{"name": "ubuntu-22.04-x86_64-ninja-gcc-release", …}]},
+        "presets-artifact": "asam-cmp-modules-cmake-presets",
+        "staging-pull": [{"match-jobs": ["<job>"],              // the core stagings the jobs consume, artifacts
+                          "artifact": "opendaq-staging-<job>",  // of the run: the input of staging-pull.yml
+                          "packages": […]}]
+      }
+    value: >-
+      {
+        "repository": ${{ toJSON(steps.matrix.outputs.repository) }},
+        "ref": ${{ toJSON(steps.matrix.outputs.ref) }},
+        "opendaq-ref": ${{ toJSON(steps.core.outputs.opendaq-ref) }},
+        "matrix": ${{ steps.matrix.outputs.matrix }},
+        "presets-artifact": ${{ toJSON(steps.matrix.outputs.presets-artifact) }},
+        "staging-pull": ${{ steps.jobs.outputs.staging-pull }}
+      }
+
+runs:
+  using: composite
+  steps:
+    - name: Get opendaq_ref
+      if: inputs.opendaq-ref == ''
+      uses: actions/checkout@v4
+      with:
+        repository: openDAQ/ASAM-CMP-Modules
+        ref: ${{ inputs.ref }}
+        sparse-checkout: opendaq_ref
+        sparse-checkout-cone-mode: false
+        path: .config/asam-cmp-modules
+
+    # a branch or a tag of the core is resolved to the commit, which is what the core staging is found by
+    # and what this staging records
+    - name: Resolve the core
+      id: core
+      shell: python3 {0}
+      env:
+        OPENDAQ_REF: ${{ inputs.opendaq-ref }}
+      run: |
+        import os, re, subprocess, sys
+
+        ref = os.environ["OPENDAQ_REF"] or open(".config/asam-cmp-modules/opendaq_ref").read().strip()
+        core = ref
+        if not re.fullmatch(r"[0-9a-f]{40}", ref):
+            out = subprocess.run(["git", "ls-remote", "https://github.com/openDAQ/openDAQ", ref, f"{ref}^{{}}"],
+                                 capture_output=True, text=True, check=True).stdout
+            refs = dict(reversed(line.split("\t")) for line in out.splitlines())
+            # a tag gives its commit (^{}), not the tag object
+            names = (f"refs/tags/{ref}^{{}}", f"refs/tags/{ref}", f"refs/heads/{ref}", f"{ref}^{{}}", ref)
+            core = next((refs[name] for name in names if name in refs), "")
+        if not core:
+            sys.exit(f"::error::{ref!r} names no openDAQ commit")
+
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"opendaq-ref={core}\n")
+
+    # the jobs, by the triplet of the core staging each is built against: what to pull, and where it goes
+    - name: List jobs
+      id: jobs
+      shell: python3 {0}
+      env:
+        JOBS: >-
+          {
+            "windows-2022-x86_64-msvs-v143-release":       "x86_64-windows-msvc-143-release",
+            "windows-2022-x86-msvs-v143-release":          "x86-windows-msvc-143-release",
+            "manylinux_2_28-x86_64-ninja-gcc-14-release":  "x86_64-manylinux_2_28-gcc-14-release",
+            "manylinux_2_28-armv8-ninja-gcc-14-release":   "armv8-manylinux_2_28-gcc-14-release",
+            "ubuntu-22.04-x86_64-ninja-gcc-release":       "x86_64-linux-gcc-11-release",
+            "ubuntu-22.04-armv8-ninja-gcc-release":        "armv8-linux-gcc-11-release",
+            "macos-26-x86_64-ninja-appleclang-21-release": "x86_64-macos-apple-clang-21-release",
+            "macos-26-armv8-ninja-appleclang-21-release":  "armv8-macos-apple-clang-21-release"
+          }
+        PACKAGES: >-
+          [
+            {"match-jobs": ["ubuntu-*"], "apt-install": ["libpcap-dev"]},
+            {"match-jobs": ["manylinux*"], "yum-install": ["libpcap-devel"]},
+            {"match-jobs": ["windows-*-x86-*"],
+             "run": "vcpkg install openssl:x86-windows; Add-Content -Path $env:GITHUB_PATH -Value C:\\vcpkg\\installed\\x86-windows\\bin -Encoding utf8"}
+          ]
+        CORE_REF: ${{ steps.core.outputs.opendaq-ref }}
+      run: |
+        import json, os
+
+        jobs = json.loads(os.environ["JOBS"])
+        staging_pull = [
+            {"match-jobs": [job], "artifact": f"opendaq-staging-{job}",
+             "packages": [{"path": "ghcr.io/openDAQ/staging/opendaq",
+                           "annotations": {"org.opencontainers.image.revision": os.environ["CORE_REF"],
+                                           "com.opendaq.package.triplet": triplet}}]}
+            for job, triplet in jobs.items()
+        ]
+        packages = [
+            {"match-jobs": [job], "artifacts": [{"name": f"opendaq-staging-{job}", "dir": "staging-deps"}]}
+            for job in jobs
+        ] + json.loads(os.environ["PACKAGES"])
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            out.write(f"list={json.dumps(list(jobs))}\n")
+            out.write(f"staging-pull={json.dumps(staging_pull)}\n")
+            out.write(f"packages={json.dumps(packages)}\n")
+
+    - id: matrix
+      uses: openDAQ/openDAQ-CI/.github/actions/matrix@reusable/split-matrix-cmake
+      with:
+        repository: openDAQ/ASAM-CMP-Modules
+        ref: ${{ inputs.ref }}
+        upload-pattern: asam-cmp-modules-*
+        timeout: '[{"timeout-minutes": 180}]'
+        include-jobs: ${{ steps.jobs.outputs.list }}
+        exclude-jobs: ${{ inputs.exclude-jobs }}
+        packages: ${{ steps.jobs.outputs.packages }}
+        cmake-presets: >-
+          [
+            {
+              "match-jobs": ["*"],
+              "configure-preset": "stage",
+              "cache-variables":
+              {
+                "CMAKE_PREFIX_PATH": "${sourceDir}/staging-deps;${sourceDir}/staging-deps/opt/opendaq",
+                "CPACK_OPENDAQ_META_FIELDS": "dependencies/opendaq/revision=${{ steps.core.outputs.opendaq-ref }}"
+              }
+            },
+            {
+              "match-jobs": ["macos-*-x86_64-*"],
+              "cache-variables": {"CMAKE_OSX_DEPLOYMENT_TARGET": "10.15"}
+            },
+            {
+              "match-jobs": ["macos-*-armv8-*"],
+              "cache-variables": {"CMAKE_OSX_DEPLOYMENT_TARGET": "11.0"}
+            }
+          ]
+        cpack-presets: >-
+          [
+            {
+              "match-jobs": ["*"],
+              "stagings": [{"name": "asam-cmp"}]
+            }
+          ]

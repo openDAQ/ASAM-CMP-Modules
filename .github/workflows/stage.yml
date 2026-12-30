@@ -33,240 +33,59 @@ on:
         default: "[]"
 
 jobs:
-  resolve:
-    name: Resolve the commits
+  # the commits, the matrix and the core stagings to pull, once: every job builds the same commits
+  config:
     runs-on: ubuntu-latest
     outputs:
-      ref: ${{ steps.commits.outputs.ref }}
-      opendaq-ref: ${{ steps.commits.outputs.opendaq-ref }}
-      repository: ${{ job.workflow_repository }}
+      config: ${{ steps.config.outputs.config }}
       skip-staging-push: ${{ inputs.skip-staging-push || job.workflow_ref != github.workflow_ref }}
     steps:
-      # this repository, also when called from another one
+      # the config action of this workflow's own commit, also when called from another repository
       - uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+
+      - id: config
+        uses: ./.github/actions/config
+        with:
           ref: ${{ inputs.ref || job.workflow_sha }}
+          opendaq-ref: ${{ inputs.opendaq-ref || (github.event_name == 'schedule' && 'refs/heads/main') || '' }}
+          exclude-jobs: ${{ inputs.exclude-jobs || '[]' }}
 
-      # the commit staged and the core it is built against; a branch or a tag of the core is resolved to the commit,
-      # which is what the core staging is found by and what this staging records
-      - name: Resolve the commits
-        id: commits
-        shell: python3 {0}
-        env:
-          OPENDAQ_REF: ${{ inputs.opendaq-ref }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          import os, re, subprocess, sys
+  pull:
+    needs: config
+    permissions:
+      contents: read
+      packages: read
+    uses: openDAQ/openDAQ-CI/.github/workflows/staging-pull.yml@reusable/split-matrix-cmake
+    with:
+      staging-artifacts: ${{ toJSON(fromJSON(needs.config.outputs.config).staging-pull) }}
+      exclude-jobs: ${{ inputs.exclude-jobs || '[]' }}
 
-          sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-
-          # the input, or else the core's main on schedule, opendaq_ref otherwise
-          core = os.environ["OPENDAQ_REF"] or ("refs/heads/main" if os.environ["EVENT"] == "schedule" else open("opendaq_ref").read().strip())
-          if not re.fullmatch(r"[0-9a-f]{40}", core):
-              out = subprocess.run(["git", "ls-remote", "https://github.com/openDAQ/openDAQ", core, f"{core}^{{}}"],
-                                   capture_output=True, text=True, check=True).stdout
-              # the peeled tag (X^{}) sorts last, so a tag gives its commit, not the tag object
-              core = sorted(out.splitlines(), key=lambda line: line.split("\t")[1])[-1].split("\t")[0] if out else ""
-          if not core:
-              sys.exit(f"::error::{os.environ['OPENDAQ_REF'] or 'opendaq_ref'} names no openDAQ commit")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"ref={sha}\n")
-              f.write(f"opendaq-ref={core}\n")
-
-
-  stage:
-    needs: resolve
+  build:
+    needs: [config, pull]
     name: ASAM-CMP-Module
     permissions:
       contents: read
-      packages: write
-    uses: openDAQ/openDAQ-CI/.github/workflows/stage.yml@v4
+    uses: openDAQ/openDAQ-CI/.github/workflows/cmake.yml@reusable/split-matrix-cmake
     with:
-      repository: ${{ needs.resolve.outputs.repository }}
-      ref: ${{ needs.resolve.outputs.ref }}
-      upload-pattern: asam-cmp-modules-*
-      timeout: '[{"timeout-minutes": 180}]'
-      include-jobs: >-
-        [
-          "windows-2022-x86_64-msvs-v143-release",
-          "windows-2022-x86-msvs-v143-release",
-          "manylinux_2_28-x86_64-ninja-gcc-14-release",
-          "manylinux_2_28-armv8-ninja-gcc-14-release",
-          "ubuntu-22.04-x86_64-ninja-gcc-release",
-          "ubuntu-22.04-armv8-ninja-gcc-release",
-          "macos-26-x86_64-ninja-appleclang-21-release",
-          "macos-26-armv8-ninja-appleclang-21-release"
-        ]
-      exclude-jobs: ${{ inputs.exclude-jobs || '[]' }}
-      staging-pull: >-
-        [
-          {
-            "match-jobs": ["windows-2022-x86_64-msvs-v143-release"],
-            "artifact": "opendaq-staging-windows-2022-x86_64-msvs-v143-release",
-            "packages": [{
-              "path": "ghcr.io/${{ github.repository_owner }}/staging/opendaq",
-              "annotations": {
-                "org.opencontainers.image.revision": "${{ needs.resolve.outputs.opendaq-ref }}",
-                "com.opendaq.package.triplet": "x86_64-windows-msvc-143-release"
-              }
-            }]
-          },
-          {
-            "match-jobs": ["windows-2022-x86-msvs-v143-release"],
-            "artifact": "opendaq-staging-windows-2022-x86-msvs-v143-release",
-            "packages": [{
-              "path": "ghcr.io/${{ github.repository_owner }}/staging/opendaq",
-              "annotations": {
-                "org.opencontainers.image.revision": "${{ needs.resolve.outputs.opendaq-ref }}",
-                "com.opendaq.package.triplet": "x86-windows-msvc-143-release"
-              }
-            }]
-          },
-          {
-            "match-jobs": ["manylinux_2_28-x86_64-ninja-gcc-14-release"],
-            "artifact": "opendaq-staging-manylinux_2_28-x86_64-ninja-gcc-14-release",
-            "packages": [{
-              "path": "ghcr.io/${{ github.repository_owner }}/staging/opendaq",
-              "annotations": {
-                "org.opencontainers.image.revision": "${{ needs.resolve.outputs.opendaq-ref }}",
-                "com.opendaq.package.triplet": "x86_64-manylinux_2_28-gcc-14-release"
-              }
-            }]
-          },
-          {
-            "match-jobs": ["manylinux_2_28-armv8-ninja-gcc-14-release"],
-            "artifact": "opendaq-staging-manylinux_2_28-armv8-ninja-gcc-14-release",
-            "packages": [{
-              "path": "ghcr.io/${{ github.repository_owner }}/staging/opendaq",
-              "annotations": {
-                "org.opencontainers.image.revision": "${{ needs.resolve.outputs.opendaq-ref }}",
-                "com.opendaq.package.triplet": "armv8-manylinux_2_28-gcc-14-release"
-              }
-            }]
-          },
-          {
-            "match-jobs": ["ubuntu-22.04-x86_64-ninja-gcc-release"],
-            "artifact": "opendaq-staging-ubuntu-22.04-x86_64-ninja-gcc-release",
-            "packages": [{
-              "path": "ghcr.io/${{ github.repository_owner }}/staging/opendaq",
-              "annotations": {
-                "org.opencontainers.image.revision": "${{ needs.resolve.outputs.opendaq-ref }}",
-                "com.opendaq.package.triplet": "x86_64-linux-gcc-11-release"
-              }
-            }]
-          },
-          {
-            "match-jobs": ["ubuntu-22.04-armv8-ninja-gcc-release"],
-            "artifact": "opendaq-staging-ubuntu-22.04-armv8-ninja-gcc-release",
-            "packages": [{
-              "path": "ghcr.io/${{ github.repository_owner }}/staging/opendaq",
-              "annotations": {
-                "org.opencontainers.image.revision": "${{ needs.resolve.outputs.opendaq-ref }}",
-                "com.opendaq.package.triplet": "armv8-linux-gcc-11-release"
-              }
-            }]
-          },
-          {
-            "match-jobs": ["macos-26-x86_64-ninja-appleclang-21-release"],
-            "artifact": "opendaq-staging-macos-26-x86_64-ninja-appleclang-21-release",
-            "packages": [{
-              "path": "ghcr.io/${{ github.repository_owner }}/staging/opendaq",
-              "annotations": {
-                "org.opencontainers.image.revision": "${{ needs.resolve.outputs.opendaq-ref }}",
-                "com.opendaq.package.triplet": "x86_64-macos-apple-clang-21-release"
-              }
-            }]
-          },
-          {
-            "match-jobs": ["macos-26-armv8-ninja-appleclang-21-release"],
-            "artifact": "opendaq-staging-macos-26-armv8-ninja-appleclang-21-release",
-            "packages": [{
-              "path": "ghcr.io/${{ github.repository_owner }}/staging/opendaq",
-              "annotations": {
-                "org.opencontainers.image.revision": "${{ needs.resolve.outputs.opendaq-ref }}",
-                "com.opendaq.package.triplet": "armv8-macos-apple-clang-21-release"
-              }
-            }]
-          }
-        ]
-      packages: >-
-        [
-          {
-            "match-jobs": ["windows-2022-x86_64-msvs-v143-release"],
-            "artifacts": [{"name": "opendaq-staging-windows-2022-x86_64-msvs-v143-release", "dir": "staging-deps"}]
-          },
-          {
-            "match-jobs": ["windows-2022-x86-msvs-v143-release"],
-            "artifacts": [{"name": "opendaq-staging-windows-2022-x86-msvs-v143-release", "dir": "staging-deps"}]
-          },
-          {
-            "match-jobs": ["manylinux_2_28-x86_64-ninja-gcc-14-release"],
-            "artifacts": [{"name": "opendaq-staging-manylinux_2_28-x86_64-ninja-gcc-14-release", "dir": "staging-deps"}]
-          },
-          {
-            "match-jobs": ["manylinux_2_28-armv8-ninja-gcc-14-release"],
-            "artifacts": [{"name": "opendaq-staging-manylinux_2_28-armv8-ninja-gcc-14-release", "dir": "staging-deps"}]
-          },
-          {
-            "match-jobs": ["ubuntu-22.04-x86_64-ninja-gcc-release"],
-            "artifacts": [{"name": "opendaq-staging-ubuntu-22.04-x86_64-ninja-gcc-release", "dir": "staging-deps"}]
-          },
-          {
-            "match-jobs": ["ubuntu-22.04-armv8-ninja-gcc-release"],
-            "artifacts": [{"name": "opendaq-staging-ubuntu-22.04-armv8-ninja-gcc-release", "dir": "staging-deps"}]
-          },
-          {
-            "match-jobs": ["macos-26-x86_64-ninja-appleclang-21-release"],
-            "artifacts": [{"name": "opendaq-staging-macos-26-x86_64-ninja-appleclang-21-release", "dir": "staging-deps"}]
-          },
-          {
-            "match-jobs": ["macos-26-armv8-ninja-appleclang-21-release"],
-            "artifacts": [{"name": "opendaq-staging-macos-26-armv8-ninja-appleclang-21-release", "dir": "staging-deps"}]
-          },
-          {
-            "match-jobs": ["ubuntu-*"],
-            "apt-install": ["libpcap-dev"]
-          },
-          {
-            "match-jobs": ["manylinux*"],
-            "yum-install": ["libpcap-devel"]
-          },
-          {
-            "match-jobs": ["windows-*-x86-*"],
-            "run": "vcpkg install openssl:x86-windows; Add-Content -Path $env:GITHUB_PATH -Value C:\\vcpkg\\installed\\x86-windows\\bin -Encoding utf8"
-          }
-        ]
-      cmake-presets: >-
-        [
-          {
-            "match-jobs": ["*"],
-            "configure-preset": "stage",
-            "cache-variables":
-            {
-              "CMAKE_PREFIX_PATH": "${sourceDir}/staging-deps;${sourceDir}/staging-deps/opt/opendaq",
-              "CPACK_OPENDAQ_META_FIELDS": "dependencies/opendaq/revision=${{ needs.resolve.outputs.opendaq-ref }}"
-            }
-          },
-          {
-            "match-jobs": ["macos-*-x86_64-*"],
-            "cache-variables": {"CMAKE_OSX_DEPLOYMENT_TARGET": "10.15"}
-          },
-          {
-            "match-jobs": ["macos-*-armv8-*"],
-            "cache-variables": {"CMAKE_OSX_DEPLOYMENT_TARGET": "11.0"}
-          }
-        ]
-      cpack-presets: >-
-        [
-          {
-            "match-jobs": ["*"],
-            "stagings": [{"name": "asam-cmp"}]
-          }
-        ]
-      skip-staging-push: ${{ needs.resolve.outputs.skip-staging-push == 'true' }}
-      staging-push: >-
+      repository: ${{ fromJSON(needs.config.outputs.config).repository }}
+      ref: ${{ fromJSON(needs.config.outputs.config).ref }}
+      opendaq-ref: ${{ fromJSON(needs.config.outputs.config).opendaq-ref }}
+      matrix: ${{ toJSON(fromJSON(needs.config.outputs.config).matrix) }}
+      presets-artifact: ${{ fromJSON(needs.config.outputs.config).presets-artifact }}
+
+  push:
+    needs: [config, build]
+    if: ${{ needs.config.outputs.skip-staging-push != 'true' }}
+    permissions:
+      contents: read
+      packages: write
+    uses: openDAQ/openDAQ-CI/.github/workflows/staging-push.yml@reusable/split-matrix-cmake
+    with:
+      revision: ${{ fromJSON(needs.config.outputs.config).ref }}
+      staging-packages: >-
         [
           {
             "path": "ghcr.io/${{ github.repository_owner }}/staging/asam-cmp-modules",
