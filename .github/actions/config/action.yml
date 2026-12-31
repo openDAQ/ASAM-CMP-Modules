@@ -188,7 +188,7 @@ runs:
             },
             {
               "match-jobs": ["manylinux*"],
-              "yum-install": ["libpcap-devel"]
+              "yum-install": ["libpcap-devel", "mono-core"]
             }
           ]
         cmake-presets: >
